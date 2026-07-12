@@ -1,0 +1,1867 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Finance Dashboard</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Finance">
+  <meta name="theme-color" content="#f5f4ef">
+  <script src="vendor/react.production.min.js"></script>
+  <script src="vendor/react-dom.production.min.js"></script>
+  <script src="vendor/babel.min.js"></script>
+  <style>
+    body { margin: 0; padding: 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useCallback, useEffect } = React;
+
+    const RATES_KEY = "payslip_rates";
+    const PREF_CURRENCY_KEY = "payslip_pref_currency";
+    const API_KEY_STORAGE = "anthropic_api_key";
+
+    const CURRENCY_FLAGS = {
+      AUD: "🇦🇺", GBP: "🇬🇧", USD: "🇺🇸", EUR: "🇪🇺", NZD: "🇳🇿", CAD: "🇨🇦",
+    };
+
+    const FALLBACK_RATES = { USD: 1, AUD: 1.52, GBP: 0.79, EUR: 0.92, NZD: 1.65, CAD: 1.37 };
+    const AVAILABLE_CURRENCIES = ["AUD", "GBP", "USD", "EUR", "NZD", "CAD"];
+
+    function formatCurrency(amount, currency = "AUD") {
+      if (amount === null || amount === undefined || isNaN(amount)) return "—";
+      return new Intl.NumberFormat("en-AU", { style: "currency", currency, maximumFractionDigits: 0 }).format(amount);
+    }
+
+    function formatDate(dateStr) {
+      if (!dateStr) return "—";
+      const d = new Date(dateStr);
+      if (isNaN(d)) return dateStr;
+      return d.toLocaleDateString("en-AU", { day: "2-digit", month: "short", year: "numeric" });
+    }
+
+    function convert(amount, from, to, rates) {
+      if (amount === null || amount === undefined || isNaN(amount)) return 0;
+      if (!from || from === to) return amount;
+      const fromRate = rates[from] || FALLBACK_RATES[from] || 1;
+      const toRate = rates[to] || FALLBACK_RATES[to] || 1;
+      return (amount / fromRate) * toRate;
+    }
+
+    function getPeriodLabel(period) {
+      const now = new Date();
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      if (period === "annual") return String(year);
+      if (period === "tax_year") {
+        const sy = month >= 6 ? year : year - 1;
+        return `FY ${String(sy).slice(2)}–${String(sy + 1).slice(2)}`;
+      }
+      return "All Time";
+    }
+
+    function filterByPeriod(items, period, dateField, customMonths) {
+      if (period === "all") return items;
+      const now = new Date();
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      let start, end;
+      if (period === "custom") {
+        const n = Math.max(1, Number(customMonths) || 1);
+        start = new Date(year, month - (n - 1), 1);
+        end = new Date(year, month + 1, 0, 23, 59, 59);
+      } else if (period === "annual") {
+        start = new Date(year, 0, 1);
+        end = new Date(year, 11, 31, 23, 59, 59);
+      } else {
+        const sy = month >= 6 ? year : year - 1;
+        start = new Date(sy, 6, 1);
+        end = new Date(sy + 1, 5, 30, 23, 59, 59);
+      }
+      return items.filter(item => {
+        const dateStr = item[dateField] || item.uploadedAt;
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        return !isNaN(d) && d >= start && d <= end;
+      });
+    }
+
+    const initialRates = (() => {
+      try {
+        const cached = JSON.parse(localStorage.getItem(RATES_KEY) || "null");
+        if (cached && cached.rates && (Date.now() - cached.fetchedAt) < 24 * 60 * 60 * 1000) return cached.rates;
+      } catch {}
+      return FALLBACK_RATES;
+    })();
+
+    const initialPrefCurrency = localStorage.getItem(PREF_CURRENCY_KEY) || "AUD";
+
+    function FinanceDashboard() {
+      const [entries, setEntries] = useState([]);
+      const [invoices, setInvoices] = useState([]);
+      const [bankSnapshots, setBankSnapshots] = useState([]);
+      const [accounts, setAccounts] = useState([]);
+      const [shifts, setShifts] = useState([]);
+      const [dataLoaded, setDataLoaded] = useState(false);
+
+      const [uploading, setUploading] = useState(false);
+      const [dragOver, setDragOver] = useState(false);
+      const [statusMsg, setStatusMsg] = useState("");
+
+      const [invoiceUploading, setInvoiceUploading] = useState(false);
+      const [invoiceDragOver, setInvoiceDragOver] = useState(false);
+      const [invoiceStatusMsg, setInvoiceStatusMsg] = useState("");
+
+      const [activeSection, setActiveSection] = useState("pay");
+      const [activeTab, setActiveTab] = useState("upload");
+
+      const [selected, setSelected] = useState(null);
+      const [selectedInvoice, setSelectedInvoice] = useState(null);
+
+      const [displayCurrency, setDisplayCurrency] = useState(initialPrefCurrency);
+      const [rates, setRates] = useState(initialRates);
+      const [ratesLoading, setRatesLoading] = useState(false);
+
+      const [apiKey, setApiKey] = useState(localStorage.getItem(API_KEY_STORAGE) || "");
+      const [showApiKeyInput, setShowApiKeyInput] = useState(false);
+      const [dataPath, setDataPath] = useState("");
+
+      const [currentBalances, setCurrentBalances] = useState({});
+
+      const [payPeriod, setPayPeriod] = useState("all");
+      const [customMonths, setCustomMonths] = useState(6);
+      const [hoverMonthIdx, setHoverMonthIdx] = useState(null);
+
+      const [showAddAccount, setShowAddAccount] = useState(false);
+      const [newAccount, setNewAccount] = useState({ name: "", emoji: "🏦", defaultCurrency: "AUD" });
+
+      // ── Work / shifts state ──
+      const [shiftUploading, setShiftUploading] = useState(false);
+      const [shiftDragOver, setShiftDragOver] = useState(false);
+      const [shiftStatusMsg, setShiftStatusMsg] = useState("");
+      const [workMonth, setWorkMonth] = useState(() => { const d = new Date(); return { year: d.getFullYear(), month: d.getMonth() }; });
+      const [pendingShifts, setPendingShifts] = useState(null); // parsed shifts awaiting confirm/edit before save
+      const [editingShift, setEditingShift] = useState(null);   // manual add / edit form ({} = new)
+
+      useEffect(() => {
+        if (window.electronAPI) {
+          window.electronAPI.loadData()
+            .then(({ payslips, bankSnapshots: snaps, invoices: invs, accounts: accs, shifts: shfts }) => {
+              setEntries(payslips);
+              setBankSnapshots(snaps);
+              setInvoices(invs);
+              setAccounts(accs);
+              setShifts(shfts || []);
+              setDataLoaded(true);
+            })
+            .catch(err => { console.error("Failed to load data:", err); setDataLoaded(true); });
+          window.electronAPI.getDataPath().then(setDataPath);
+        } else {
+          try { setEntries(JSON.parse(localStorage.getItem("payslip_entries") || "[]")); } catch {}
+          try { setBankSnapshots(JSON.parse(localStorage.getItem("bank_snapshots") || "[]")); } catch {}
+          try { setInvoices(JSON.parse(localStorage.getItem("invoices") || "[]")); } catch {}
+          try { setShifts(JSON.parse(localStorage.getItem("shifts") || "[]")); } catch {}
+          try { setAccounts(JSON.parse(localStorage.getItem("accounts") || "[]")); } catch {}
+          setDataLoaded(true);
+        }
+      }, []);
+
+      // Keep currentBalances in sync with accounts list
+      useEffect(() => {
+        setCurrentBalances(prev =>
+          accounts.reduce((acc, a) => ({
+            ...acc,
+            [a.id]: prev[a.id] || { amount: "", currency: a.defaultCurrency },
+          }), {})
+        );
+      }, [accounts]);
+
+      useEffect(() => {
+        const cached = (() => { try { return JSON.parse(localStorage.getItem(RATES_KEY) || "null"); } catch { return null; } })();
+        if (cached && cached.rates && (Date.now() - cached.fetchedAt) < 24 * 60 * 60 * 1000) return;
+        setRatesLoading(true);
+        fetch("https://open.er-api.com/v6/latest/USD")
+          .then(r => r.json())
+          .then(data => {
+            if (data.rates) {
+              const filtered = {};
+              Object.keys(FALLBACK_RATES).forEach(c => { if (data.rates[c]) filtered[c] = data.rates[c]; });
+              setRates(filtered);
+              try { localStorage.setItem(RATES_KEY, JSON.stringify({ rates: filtered, fetchedAt: Date.now() })); } catch {}
+            }
+          })
+          .catch(() => {})
+          .finally(() => setRatesLoading(false));
+      }, []);
+
+      useEffect(() => { localStorage.setItem(PREF_CURRENCY_KEY, displayCurrency); }, [displayCurrency]);
+      useEffect(() => { if (apiKey) localStorage.setItem(API_KEY_STORAGE, apiKey); }, [apiKey]);
+
+      // ── Persist functions ──────────────────────────────────────────────────
+
+      const saveEntries = (newEntries) => {
+        setEntries(newEntries);
+        if (window.electronAPI) window.electronAPI.savePayslips(newEntries).catch(console.error);
+        else { try { localStorage.setItem("payslip_entries", JSON.stringify(newEntries)); } catch {} }
+      };
+
+      const saveInvoiceList = (newInvoices) => {
+        setInvoices(newInvoices);
+        if (window.electronAPI) window.electronAPI.saveInvoices(newInvoices).catch(console.error);
+        else { try { localStorage.setItem("invoices", JSON.stringify(newInvoices)); } catch {} }
+      };
+
+      const saveShiftList = (newShifts) => {
+        const sorted = [...newShifts].sort((a, b) => (a.date || "").localeCompare(b.date || "") || (a.startTime || "").localeCompare(b.startTime || ""));
+        setShifts(sorted);
+        if (window.electronAPI) window.electronAPI.saveShifts(sorted).catch(console.error);
+        else { try { localStorage.setItem("shifts", JSON.stringify(sorted)); } catch {} }
+      };
+
+      const saveBankSnapshots = (newSnapshots) => {
+        setBankSnapshots(newSnapshots);
+        if (window.electronAPI) window.electronAPI.saveBankSnapshots(newSnapshots).catch(console.error);
+        else { try { localStorage.setItem("bank_snapshots", JSON.stringify(newSnapshots)); } catch {} }
+      };
+
+      const saveAccountList = (newAccounts) => {
+        setAccounts(newAccounts);
+        if (window.electronAPI) window.electronAPI.saveAccounts(newAccounts).catch(console.error);
+        else { try { localStorage.setItem("accounts", JSON.stringify(newAccounts)); } catch {} }
+      };
+
+      // ── Full backup / restore (for moving data between devices) ──────────
+
+      const exportAllJSON = () => {
+        const payload = {
+          app: "finance-dashboard-backup", version: 1, exportedAt: new Date().toISOString(),
+          payslips: entries, invoices, bankSnapshots, accounts, shifts,
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = `finance-backup_${new Date().toISOString().split("T")[0]}.json`;
+        link.click();
+        URL.revokeObjectURL(link.href);
+        setStatusMsg("✓ Backup exported"); setTimeout(() => setStatusMsg(""), 2000);
+      };
+
+      const importAllJSON = (file) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const data = JSON.parse(e.target.result);
+            if (data.app !== "finance-dashboard-backup") { alert("Not a Finance Dashboard backup file."); return; }
+            if (!confirm("Restore this backup? It replaces all data currently on this device.")) return;
+            saveEntries(data.payslips || []);
+            saveInvoiceList(data.invoices || []);
+            saveBankSnapshots(data.bankSnapshots || []);
+            saveAccountList(data.accounts || []);
+            saveShiftList(data.shifts || []);
+            setStatusMsg("✓ Backup restored"); setTimeout(() => setStatusMsg(""), 2000);
+          } catch (err) { alert("Could not read backup: " + err.message); }
+        };
+        reader.readAsText(file);
+      };
+
+      // ── Export ────────────────────────────────────────────────────────────
+
+      const exportPayslipsCSV = () => {
+        const headers = ["Date Added", "Employer", "Country", "Pay Date", "Period Start", "Period End", "Gross Pay", "Net Pay", "Tax Withheld", "Super", "Currency", "Notes", "File Name"];
+        const rows = entries.map(e => [
+          e.uploadedAt || "", e.employer || "", e.country || "", e.payDate || "",
+          e.payPeriodStart || "", e.payPeriodEnd || "", e.grossPay || "", e.netPay || "",
+          e.taxWithheld || "", e.superContributions || "", e.currency || "", e.notes || "", e.fileName || "",
+        ]);
+        downloadCSV([headers, ...rows], `payslips_${new Date().toISOString().split("T")[0]}.csv`);
+        setStatusMsg("✓ Payslips exported"); setTimeout(() => setStatusMsg(""), 2000);
+      };
+
+      const exportInvoicesCSV = () => {
+        const headers = ["Date Added", "Client", "Invoice Number", "Invoice Date", "Subtotal", "GST", "Total", "Currency", "Notes", "File Name"];
+        const rows = invoices.map(e => [
+          e.uploadedAt || "", e.client || "", e.invoiceNumber || "", e.invoiceDate || "",
+          e.subtotal ?? "", e.gst ?? "", e.total ?? "", e.currency || "", e.notes || "", e.fileName || "",
+        ]);
+        downloadCSV([headers, ...rows], `invoices_${new Date().toISOString().split("T")[0]}.csv`);
+        setInvoiceStatusMsg("✓ Invoices exported"); setTimeout(() => setInvoiceStatusMsg(""), 2000);
+      };
+
+      const exportBankSnapshotsCSV = () => {
+        const headers = ["Date", ...accounts.map(a => `${a.name} Amount`), ...accounts.map(a => `${a.name} Currency`)];
+        const rows = bankSnapshots.map(snap => {
+          const amounts = accounts.map(a => snap.balances[a.id]?.amount || "");
+          const currencies = accounts.map(a => snap.balances[a.id]?.currency || "");
+          return [snap.date, ...amounts, ...currencies];
+        });
+        downloadCSV([headers, ...rows], `bank_snapshots_${new Date().toISOString().split("T")[0]}.csv`);
+        setStatusMsg("✓ Bank snapshots exported"); setTimeout(() => setStatusMsg(""), 2000);
+      };
+
+      function downloadCSV(rows, filename) {
+        const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.click();
+      }
+
+      // ── Import ────────────────────────────────────────────────────────────
+
+      const importPayslipsCSV = (file) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const text = e.target.result;
+            const lines = text.split("\n").filter(l => l.trim());
+            const imported = lines.slice(1).map(line => {
+              const values = line.match(/("(?:[^"]|"")*"|[^,]*)/g).map(v => v.replace(/^"|"$/g, "").replace(/""/g, '"'));
+              return {
+                id: Date.now() + Math.random(), uploadedAt: values[0] || new Date().toISOString(),
+                employer: values[1] || "", country: values[2] || "", payDate: values[3] || "",
+                payPeriodStart: values[4] || "", payPeriodEnd: values[5] || "",
+                grossPay: parseFloat(values[6]) || null, netPay: parseFloat(values[7]) || null,
+                taxWithheld: parseFloat(values[8]) || null, superContributions: parseFloat(values[9]) || null,
+                currency: values[10] || "AUD", notes: values[11] || "", fileName: values[12] || "",
+              };
+            });
+            saveEntries([...entries, ...imported]);
+            setStatusMsg(`✓ Imported ${imported.length} payslip(s)`);
+            setTimeout(() => setStatusMsg(""), 3000);
+          } catch (err) { alert("Failed to import CSV: " + err.message); }
+        };
+        reader.readAsText(file);
+      };
+
+      const importBankSnapshotsCSV = (file) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const text = e.target.result;
+            const lines = text.split("\n").filter(l => l.trim());
+            const imported = lines.slice(1).map(line => {
+              const values = line.match(/("(?:[^"]|"")*"|[^,]*)/g).map(v => v.replace(/^"|"$/g, "").replace(/""/g, '"'));
+              const balances = {};
+              accounts.forEach((account, i) => {
+                const amount = parseFloat(values[1 + i]);
+                const currency = values[1 + accounts.length + i] || account.defaultCurrency;
+                if (!isNaN(amount) && amount !== 0) balances[account.id] = { amount, currency };
+              });
+              return { id: Date.now() + Math.random(), date: values[0] || new Date().toISOString(), balances };
+            });
+            saveBankSnapshots([...bankSnapshots, ...imported]);
+            setStatusMsg(`✓ Imported ${imported.length} snapshot(s)`);
+            setTimeout(() => setStatusMsg(""), 3000);
+          } catch (err) { alert("Failed to import CSV: " + err.message); }
+        };
+        reader.readAsText(file);
+      };
+
+      // ── PDF extraction ────────────────────────────────────────────────────
+
+      const extractFromPDF = async (file) => {
+        if (!apiKey) { alert("Please set your Anthropic API key first"); throw new Error("No API key"); }
+        const base64Data = await readFileAsBase64(file);
+        let data;
+        if (window.electronAPI && !isImageFile(file)) {
+          data = await window.electronAPI.callAnthropicAPI({ apiKey, base64Data });
+        } else {
+          const response = await fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { ...BROWSER_API_HEADERS, "x-api-key": apiKey },
+            body: JSON.stringify({
+              model: "claude-sonnet-4-6", max_tokens: 1000,
+              messages: [{ role: "user", content: [
+                fileContentBlock(file, base64Data),
+                { type: "text", text: `Extract payslip data and return ONLY a JSON object with no preamble or markdown. Carefully determine the currency:\n- UK payslips: currency is "GBP"\n- Australian payslips: currency is "AUD"\n\nFields: { "employer": "string", "country": "AU or UK etc", "payPeriodStart": "YYYY-MM-DD or null", "payPeriodEnd": "YYYY-MM-DD or null", "payDate": "YYYY-MM-DD or null", "grossPay": number or null, "netPay": number or null, "taxWithheld": number or null, "superContributions": number or null, "currency": "AUD or GBP etc", "notes": "string" }\nReturn only the JSON, nothing else.` },
+              ]}],
+            }),
+          });
+          if (!response.ok) { const error = await response.json(); throw new Error(error.error?.message || "API request failed"); }
+          data = await response.json();
+        }
+        return parseAPIResponse(data);
+      };
+
+      const extractInvoiceFromPDF = async (file) => {
+        if (!apiKey) { alert("Please set your Anthropic API key first"); throw new Error("No API key"); }
+        const base64Data = await readFileAsBase64(file);
+        let data;
+        if (window.electronAPI && !isImageFile(file)) {
+          data = await window.electronAPI.callAnthropicInvoiceAPI({ apiKey, base64Data });
+        } else {
+          const response = await fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { ...BROWSER_API_HEADERS, "x-api-key": apiKey },
+            body: JSON.stringify({
+              model: "claude-sonnet-4-6", max_tokens: 1000,
+              messages: [{ role: "user", content: [
+                fileContentBlock(file, base64Data),
+                { type: "text", text: `Extract tax invoice data and return ONLY a JSON object with no preamble or markdown.\n\nFields: { "client": "string (who the invoice was sent to)", "invoiceNumber": "string or null", "invoiceDate": "YYYY-MM-DD or null", "subtotal": number or null, "gst": number or null, "total": number or null, "currency": "AUD or GBP etc", "notes": "string" }\nReturn only the JSON, nothing else.` },
+              ]}],
+            }),
+          });
+          if (!response.ok) { const error = await response.json(); throw new Error(error.error?.message || "API request failed"); }
+          data = await response.json();
+        }
+        return parseAPIResponse(data);
+      };
+
+      const extractShiftsFromPDF = async (file) => {
+        if (!apiKey) { alert("Please set your Anthropic API key first"); throw new Error("No API key"); }
+        const base64Data = await readFileAsBase64(file);
+        let data;
+        if (window.electronAPI && !isImageFile(file)) {
+          data = await window.electronAPI.callAnthropicShiftAPI({ apiKey, base64Data });
+        } else {
+          const response = await fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { ...BROWSER_API_HEADERS, "x-api-key": apiKey },
+            body: JSON.stringify({
+              model: "claude-sonnet-4-6", max_tokens: 2000,
+              messages: [{ role: "user", content: [
+                fileContentBlock(file, base64Data),
+                { type: "text", text: `This is a locum agency shift confirmation. It may contain one OR multiple shifts. Return ONLY JSON: { "shifts": [ { "date": "YYYY-MM-DD", "startTime": "HH:MM (24h)", "endTime": "HH:MM (24h)", "hours": number or null, "hourlyRate": number or null, "totalPay": number or null, "currency": "AUD or GBP", "hospital": "string", "agency": "string", "role": "string", "notes": "string" } ] }. Australian sites → AUD, UK/NHS → GBP. Return only the JSON.` },
+              ]}],
+            }),
+          });
+          if (!response.ok) { const error = await response.json(); throw new Error(error.error?.message || "API request failed"); }
+          data = await response.json();
+        }
+        const parsed = parseAPIResponse(data);
+        const arr = Array.isArray(parsed.shifts) ? parsed.shifts : (Array.isArray(parsed) ? parsed : [parsed]);
+        return arr.filter(s => s && (s.date || s.startTime));
+      };
+
+      // Hours between HH:MM start/end, handling shifts that cross midnight.
+      function computeHours(start, end) {
+        if (!start || !end) return null;
+        const [sh, sm] = start.split(":").map(Number);
+        const [eh, em] = end.split(":").map(Number);
+        if ([sh, sm, eh, em].some(isNaN)) return null;
+        let mins = (eh * 60 + em) - (sh * 60 + sm);
+        if (mins < 0) mins += 24 * 60; // crosses midnight
+        return Math.round((mins / 60) * 100) / 100;
+      }
+      function shiftCur(s) { return s.currency === "GBP" ? "£" : "$"; }
+      function shiftRateLabel(s) {
+        if (s.hourlyRate != null && s.hourlyRate !== "") return `${shiftCur(s)}${s.hourlyRate}/hr`;
+        if (s.totalPay != null && s.totalPay !== "") return `${shiftCur(s)}${s.totalPay}`;
+        return "—";
+      }
+      function shiftTotalPay(s) {
+        if (s.totalPay != null && s.totalPay !== "") return Number(s.totalPay);
+        if (s.hourlyRate != null && s.hourlyRate !== "" && s.hours != null && s.hours !== "") return Math.round(Number(s.hourlyRate) * Number(s.hours) * 100) / 100;
+        return null;
+      }
+      const shiftFieldStyle = { display: "flex", flexDirection: "column", gap: 3 };
+      const shiftLabelStyle = { fontSize: 9, textTransform: "uppercase", letterSpacing: 0.5, color: "#8a8a82" };
+      const shiftInputStyle = { border: "1px solid #d8d4c8", borderRadius: 5, padding: "6px 8px", fontSize: 12, fontFamily: "inherit", background: "#fff", width: "100%", boxSizing: "border-box" };
+
+      // Image uploads (e.g. photographed payslips) go to the API as image blocks;
+      // PDFs as document blocks. iOS converts HEIC to JPEG on upload automatically.
+      const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+      const isImageFile = (file) => IMAGE_TYPES.includes(file.type);
+      const isUploadableFile = (file) => isImageFile(file) || file.type === "application/pdf" || file.name.endsWith(".pdf");
+      const fileContentBlock = (file, base64Data) => isImageFile(file)
+        ? { type: "image", source: { type: "base64", media_type: file.type, data: base64Data } }
+        : { type: "document", source: { type: "base64", media_type: "application/pdf", data: base64Data } };
+      // Required for calling the Anthropic API from a browser (mobile/PWA)
+      const BROWSER_API_HEADERS = { "Content-Type": "application/json", "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" };
+
+      function readFileAsBase64(file) {
+        return new Promise((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(r.result.split(",")[1]);
+          r.onerror = () => rej(new Error("Read failed"));
+          r.readAsDataURL(file);
+        });
+      }
+
+      function parseAPIResponse(data) {
+        const text = data.content?.map(i => i.text || "").join("") || "";
+        const clean = text.replace(/```json|```/g, "").trim();
+        return JSON.parse(clean);
+      }
+
+      // ── Process uploaded files ────────────────────────────────────────────
+
+      const processFiles = async (files) => {
+        const pdfs = Array.from(files).filter(isUploadableFile);
+        if (!pdfs.length) { setStatusMsg("No PDF or image files found."); return; }
+        setUploading(true);
+        setStatusMsg(`Processing ${pdfs.length} file(s)…`);
+        const newEntries = [...entries];
+        let successCount = 0;
+        let duplicateCount = 0;
+        for (const file of pdfs) {
+          if (entries.some(e => e.fileName === file.name)) {
+            duplicateCount++;
+            setStatusMsg(`Already uploaded: ${file.name}`);
+            await new Promise(r => setTimeout(r, 1200));
+            continue;
+          }
+          setStatusMsg(`Extracting data from: ${file.name}…`);
+          try {
+            const extracted = await extractFromPDF(file);
+            newEntries.push({ id: Date.now() + Math.random(), fileName: file.name, uploadedAt: new Date().toISOString(), ...extracted });
+            successCount++;
+          } catch (e) {
+            setStatusMsg(`Failed to parse ${file.name}: ${e.message}`);
+            await new Promise(r => setTimeout(r, 1500));
+          }
+        }
+        if (successCount > 0) saveEntries(newEntries);
+        setUploading(false);
+        if (successCount === 0 && duplicateCount > 0) {
+          setStatusMsg(duplicateCount === 1 ? "Payslip already uploaded." : `${duplicateCount} payslips already uploaded.`);
+        } else if (successCount > 0 && duplicateCount > 0) {
+          setStatusMsg(`✓ Added ${successCount} payslip(s). ${duplicateCount} already uploaded.`);
+          setActiveTab("dashboard");
+        } else {
+          setStatusMsg(`✓ Added ${successCount} payslip(s) successfully.`);
+          setActiveTab("dashboard");
+        }
+        setTimeout(() => setStatusMsg(""), 4000);
+      };
+
+      const processInvoiceFiles = async (files) => {
+        const pdfs = Array.from(files).filter(isUploadableFile);
+        if (!pdfs.length) { setInvoiceStatusMsg("No PDF or image files found."); return; }
+        setInvoiceUploading(true);
+        setInvoiceStatusMsg(`Processing ${pdfs.length} file(s)…`);
+        const newInvoices = [...invoices];
+        let successCount = 0;
+        for (const file of pdfs) {
+          setInvoiceStatusMsg(`Extracting data from: ${file.name}…`);
+          try {
+            const extracted = await extractInvoiceFromPDF(file);
+            newInvoices.push({ id: Date.now() + Math.random(), fileName: file.name, uploadedAt: new Date().toISOString(), ...extracted });
+            successCount++;
+          } catch (e) {
+            setInvoiceStatusMsg(`Failed to parse ${file.name}: ${e.message}`);
+            await new Promise(r => setTimeout(r, 1500));
+          }
+        }
+        saveInvoiceList(newInvoices);
+        setInvoiceUploading(false);
+        setInvoiceStatusMsg(`✓ Added ${successCount} invoice(s) successfully.`);
+        setActiveInvoiceTab("dashboard");
+        setTimeout(() => setInvoiceStatusMsg(""), 3000);
+      };
+
+      const processShiftFiles = async (files) => {
+        const pdfs = Array.from(files).filter(isUploadableFile);
+        if (!pdfs.length) { setShiftStatusMsg("No PDF or image files found."); return; }
+        setShiftUploading(true);
+        setShiftStatusMsg(`Reading ${pdfs.length} confirmation(s)…`);
+        const collected = [];
+        for (const file of pdfs) {
+          setShiftStatusMsg(`Extracting shifts from: ${file.name}…`);
+          try {
+            const extracted = await extractShiftsFromPDF(file);
+            extracted.forEach(s => {
+              const startTime = s.startTime || "";
+              const endTime = s.endTime || "";
+              const hours = (s.hours ?? null) !== null ? s.hours : computeHours(startTime, endTime);
+              collected.push({
+                id: Date.now() + Math.random(),
+                fileName: file.name,
+                uploadedAt: new Date().toISOString(),
+                date: s.date || "", startTime, endTime, hours,
+                hourlyRate: s.hourlyRate ?? null,
+                totalPay: s.totalPay ?? null,
+                currency: s.currency || "AUD",
+                hospital: s.hospital || "", agency: s.agency || "", role: s.role || "", notes: s.notes || "",
+              });
+            });
+          } catch (e) {
+            setShiftStatusMsg(`Failed to parse ${file.name}: ${e.message}`);
+            await new Promise(r => setTimeout(r, 1500));
+          }
+        }
+        setShiftUploading(false);
+        if (collected.length) {
+          setPendingShifts(collected);
+          setShiftStatusMsg(`Found ${collected.length} shift(s) — review &amp; save.`);
+        } else {
+          setShiftStatusMsg("No shifts found in the file(s).");
+        }
+        setTimeout(() => setShiftStatusMsg(""), 4000);
+      };
+
+      const onShiftDrop = useCallback(async (e) => { e.preventDefault(); setShiftDragOver(false); await processShiftFiles(e.dataTransfer.files); }, [apiKey, shifts]);
+      const onShiftFileInput = async (e) => { await processShiftFiles(e.target.files); e.target.value = ""; };
+
+      const confirmPendingShifts = () => {
+        if (!pendingShifts || !pendingShifts.length) { setPendingShifts(null); return; }
+        saveShiftList([...shifts, ...pendingShifts]);
+        setShiftStatusMsg(`✓ Added ${pendingShifts.length} shift(s).`);
+        setPendingShifts(null);
+        setTimeout(() => setShiftStatusMsg(""), 3000);
+      };
+      const updatePendingShift = (idx, field, value) => setPendingShifts(ps => ps.map((s, i) => i === idx ? { ...s, [field]: value } : s));
+      const removePendingShift = (idx) => setPendingShifts(ps => { const next = ps.filter((_, i) => i !== idx); return next.length ? next : null; });
+
+      const saveManualShift = (shift) => {
+        const startTime = shift.startTime || "";
+        const endTime = shift.endTime || "";
+        const hours = (shift.hours !== "" && shift.hours != null) ? Number(shift.hours) : computeHours(startTime, endTime);
+        const clean = {
+          id: shift.id || (Date.now() + Math.random()),
+          fileName: shift.fileName || "",
+          uploadedAt: shift.uploadedAt || new Date().toISOString(),
+          date: shift.date || "", startTime, endTime, hours,
+          hourlyRate: (shift.hourlyRate === "" || shift.hourlyRate == null) ? null : Number(shift.hourlyRate),
+          totalPay: (shift.totalPay === "" || shift.totalPay == null) ? null : Number(shift.totalPay),
+          currency: shift.currency || "AUD",
+          hospital: shift.hospital || "", agency: shift.agency || "", role: shift.role || "", notes: shift.notes || "",
+        };
+        const exists = shifts.some(s => s.id === clean.id);
+        saveShiftList(exists ? shifts.map(s => s.id === clean.id ? clean : s) : [...shifts, clean]);
+        setEditingShift(null);
+      };
+      const deleteShift = (id) => { saveShiftList(shifts.filter(s => s.id !== id)); };
+
+      const onDrop = useCallback(async (e) => { e.preventDefault(); setDragOver(false); await processFiles(e.dataTransfer.files); }, [entries, apiKey]);
+      const onInvoiceDrop = useCallback(async (e) => { e.preventDefault(); setInvoiceDragOver(false); await processInvoiceFiles(e.dataTransfer.files); }, [invoices, apiKey]);
+      const onFileInput = async (e) => { await processFiles(e.target.files); e.target.value = ""; };
+      const onInvoiceFileInput = async (e) => { await processInvoiceFiles(e.target.files); e.target.value = ""; };
+
+      const deleteEntry = (id) => { saveEntries(entries.filter(e => e.id !== id)); if (selected?.id === id) setSelected(null); };
+      const deleteInvoice = (id) => { saveInvoiceList(invoices.filter(e => e.id !== id)); if (selectedInvoice?.id === id) setSelectedInvoice(null); };
+
+      // ── Bank functions ────────────────────────────────────────────────────
+
+      const saveSnapshot = () => {
+        const balances = {};
+        let hasData = false;
+        accounts.forEach(account => {
+          const val = parseFloat(currentBalances[account.id]?.amount);
+          const currency = currentBalances[account.id]?.currency || account.defaultCurrency;
+          if (!isNaN(val) && val !== 0) { balances[account.id] = { amount: val, currency }; hasData = true; }
+        });
+        if (!hasData) { alert("Please enter at least one balance"); return; }
+        saveBankSnapshots([...bankSnapshots, { id: Date.now(), date: new Date().toISOString(), balances }]);
+        setCurrentBalances(accounts.reduce((acc, a) => ({ ...acc, [a.id]: { amount: "", currency: a.defaultCurrency } }), {}));
+        setStatusMsg("✓ Snapshot saved");
+        setTimeout(() => setStatusMsg(""), 2000);
+      };
+
+      const deleteSnapshot = (id) => { saveBankSnapshots(bankSnapshots.filter(s => s.id !== id)); };
+
+      const addAccount = () => {
+        if (!newAccount.name.trim()) { alert("Please enter an account name"); return; }
+        const account = { id: `account_${Date.now()}`, name: newAccount.name.trim(), emoji: newAccount.emoji || "🏦", defaultCurrency: newAccount.defaultCurrency };
+        saveAccountList([...accounts, account]);
+        setNewAccount({ name: "", emoji: "🏦", defaultCurrency: "AUD" });
+        setShowAddAccount(false);
+      };
+
+      const deleteAccount = (id) => {
+        if (!confirm("Delete this account? It will no longer appear in new snapshots (existing snapshots are unchanged).")) return;
+        saveAccountList(accounts.filter(a => a.id !== id));
+      };
+
+      // ── Helpers ───────────────────────────────────────────────────────────
+
+      const getCountry = (entry) => {
+        if (entry.country) return entry.country.toUpperCase();
+        const map = { AUD: "AU", GBP: "UK", USD: "US", EUR: "EU", NZD: "NZ", CAD: "CA" };
+        return map[entry.currency] || "AU";
+      };
+
+      const getFlag = (entry) => {
+        const country = getCountry(entry);
+        const flags = { AU: "🇦🇺", UK: "🇬🇧", GB: "🇬🇧", US: "🇺🇸", EU: "🇪🇺", NZ: "🇳🇿", CA: "🇨🇦" };
+        return flags[country] || "🏳️";
+      };
+
+      const toDisplay = (amount, fromCurrency) => convert(amount, fromCurrency || "AUD", displayCurrency, rates);
+
+      // ── Payslip computed values ───────────────────────────────────────────
+
+      const filteredEntries = filterByPeriod(entries, payPeriod, 'payDate', customMonths);
+
+      const totalGross = filteredEntries.reduce((s, e) => s + toDisplay(e.grossPay || 0, e.currency), 0);
+      const totalNet = filteredEntries.reduce((s, e) => s + toDisplay(e.netPay || 0, e.currency), 0);
+      const totalTax = filteredEntries.reduce((s, e) => s + toDisplay(e.taxWithheld || 0, e.currency), 0);
+      const totalSuper = filteredEntries.reduce((s, e) => s + toDisplay(e.superContributions || 0, e.currency), 0);
+
+      const byEmployer = filteredEntries.reduce((acc, e) => {
+        const key = e.employer || "Unknown";
+        if (!acc[key]) acc[key] = { count: 0, gross: 0, net: 0, currency: e.currency, country: getCountry(e), flag: getFlag(e) };
+        acc[key].count++;
+        acc[key].gross += toDisplay(e.grossPay || 0, e.currency);
+        acc[key].net += toDisplay(e.netPay || 0, e.currency);
+        return acc;
+      }, {});
+
+      const sorted = [...entries].sort((a, b) => {
+        const da = a.payDate || a.uploadedAt;
+        const db = b.payDate || b.uploadedAt;
+        return db.localeCompare(da);
+      });
+
+      // ── Invoice computed values ───────────────────────────────────────────
+
+      const filteredInvoices = filterByPeriod(invoices, payPeriod, 'invoiceDate', customMonths);
+
+      const totalInvoiced = filteredInvoices.reduce((s, e) => s + toDisplay(e.total || e.subtotal || 0, e.currency), 0);
+      const totalInvoiceGst = filteredInvoices.reduce((s, e) => s + toDisplay(e.gst || 0, e.currency), 0);
+      const totalInvoiceSubtotal = filteredInvoices.reduce((s, e) => s + toDisplay(e.subtotal || 0, e.currency), 0);
+      const combinedGross = totalGross + totalInvoiced;
+
+      const byClient = filteredInvoices.reduce((acc, e) => {
+        const key = e.client || "Unknown";
+        if (!acc[key]) acc[key] = { count: 0, total: 0, gst: 0, currency: e.currency };
+        acc[key].count++;
+        acc[key].total += toDisplay(e.total || e.subtotal || 0, e.currency);
+        acc[key].gst += toDisplay(e.gst || 0, e.currency);
+        return acc;
+      }, {});
+
+      const sortedInvoices = [...invoices].sort((a, b) => {
+        const da = a.invoiceDate || a.uploadedAt;
+        const db = b.invoiceDate || b.uploadedAt;
+        return db.localeCompare(da);
+      });
+
+      // ── Monthly earnings buckets (for the Pay dashboard chart) ────────────
+
+      const monthlyData = (() => {
+        const buckets = {};
+        const keyOf = (dateStr) => {
+          const d = new Date(dateStr);
+          if (isNaN(d)) return null;
+          return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+        };
+        const parseDay = (s) => {
+          if (!s) return null;
+          const d = new Date(s);
+          if (isNaN(d)) return null;
+          return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+        };
+        const addToBucket = (k, field, amount) => {
+          if (!buckets[k]) buckets[k] = { payslips: 0, invoices: 0 };
+          buckets[k][field] += amount;
+        };
+        // Payslips: attribute gross to when the work was done — spread across the
+        // pay period pro-rata by days in each month; fall back to pay date when
+        // no period is recorded
+        filteredEntries.forEach(e => {
+          const amount = toDisplay(e.grossPay || 0, e.currency);
+          const start = parseDay(e.payPeriodStart);
+          const end = parseDay(e.payPeriodEnd);
+          if (start && end && end >= start) {
+            const dayMs = 86400000;
+            const totalDays = Math.round((end - start) / dayMs) + 1;
+            let cur = new Date(start.getFullYear(), start.getMonth(), 1);
+            while (cur <= end) {
+              const sliceStart = cur > start ? cur : start;
+              const monthEnd = new Date(cur.getFullYear(), cur.getMonth() + 1, 0);
+              const sliceEnd = monthEnd < end ? monthEnd : end;
+              const days = Math.round((sliceEnd - sliceStart) / dayMs) + 1;
+              addToBucket(`${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, "0")}`, "payslips", amount * days / totalDays);
+              cur = new Date(cur.getFullYear(), cur.getMonth() + 1, 1);
+            }
+          } else {
+            const k = keyOf(e.payPeriodEnd || e.payPeriodStart || e.payDate || e.uploadedAt);
+            if (k) addToBucket(k, "payslips", amount);
+          }
+        });
+        filteredInvoices.forEach(inv => {
+          const k = keyOf(inv.invoiceDate || inv.uploadedAt);
+          if (!k) return;
+          if (!buckets[k]) buckets[k] = { payslips: 0, invoices: 0 };
+          buckets[k].invoices += toDisplay(inv.total || inv.subtotal || 0, inv.currency);
+        });
+        const dataKeys = Object.keys(buckets).sort();
+        if (!dataKeys.length) return [];
+        // Range: custom period spans exactly its window; all-time spans first→last record month
+        let sy, sm, ey, em;
+        if (payPeriod === "custom") {
+          const now = new Date();
+          const n = Math.max(1, Number(customMonths) || 1);
+          const startD = new Date(now.getFullYear(), now.getMonth() - (n - 1), 1);
+          sy = startD.getFullYear(); sm = startD.getMonth() + 1;
+          ey = now.getFullYear(); em = now.getMonth() + 1;
+        } else {
+          [sy, sm] = dataKeys[0].split("-").map(Number);
+          [ey, em] = dataKeys[dataKeys.length - 1].split("-").map(Number);
+        }
+        const out = [];
+        let y = sy, m = sm;
+        while (y < ey || (y === ey && m <= em)) {
+          const k = `${y}-${String(m).padStart(2, "0")}`;
+          const b = buckets[k] || { payslips: 0, invoices: 0 };
+          out.push({
+            key: k,
+            label: new Date(y, m - 1, 1).toLocaleDateString("en-AU", { month: "short", year: "2-digit" }),
+            payslips: b.payslips,
+            invoices: b.invoices,
+            total: b.payslips + b.invoices,
+          });
+          m++; if (m > 12) { m = 1; y++; }
+        }
+        return out;
+      })();
+
+      const monthlyAvg = monthlyData.length ? monthlyData.reduce((s, m) => s + m.total, 0) / monthlyData.length : 0;
+      const bestMonth = monthlyData.reduce((best, m) => (m.total > (best?.total || 0) ? m : best), null);
+
+      // ── Bank computed values ──────────────────────────────────────────────
+
+      const snapshotTotals = bankSnapshots.map(snap => {
+        let total = 0;
+        Object.entries(snap.balances || {}).forEach(([, data]) => {
+          if (data) total += toDisplay(data.amount || 0, data.currency || "AUD");
+        });
+        return { ...snap, total };
+      }).sort((a, b) => a.date.localeCompare(b.date));
+
+      const currentTotal = accounts.reduce((sum, account) => {
+        const val = parseFloat(currentBalances[account.id]?.amount) || 0;
+        return sum + toDisplay(val, currentBalances[account.id]?.currency || account.defaultCurrency);
+      }, 0);
+
+      const maxTotal = snapshotTotals.length ? Math.max(...snapshotTotals.map(s => s.total)) : 1;
+
+      // Between consecutive snapshots: income landed (payslip net, by pay date),
+      // change in total savings, and the implied spending (income − change)
+      const snapshotIntervals = snapshotTotals.map((snap, i) => {
+        if (i === 0) return null;
+        const prev = snapshotTotals[i - 1];
+        const start = new Date(prev.date), end = new Date(snap.date);
+        const income = entries.reduce((s, e) => {
+          const d = new Date(e.payDate || e.uploadedAt);
+          return (!isNaN(d) && d > start && d <= end) ? s + toDisplay(e.netPay || 0, e.currency) : s;
+        }, 0);
+        const delta = snap.total - prev.total;
+        return { income, delta, spent: income - delta, days: Math.max(1, Math.round((end - start) / 86400000)) };
+      });
+      const latestInterval = snapshotIntervals.length > 1 ? snapshotIntervals[snapshotIntervals.length - 1] : null;
+
+      const availableCurrencies = Array.from(new Set(["AUD", "GBP", "USD", "EUR", ...entries.map(e => e.currency).filter(Boolean)]));
+
+      if (!dataLoaded) {
+        return (
+          <div style={{ minHeight: "100vh", background: "#f5f4ef", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: "#8a8a82", letterSpacing: "0.06em" }}>
+              Loading data…
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div style={{ minHeight: "100vh", background: "#f5f4ef", fontFamily: "'JetBrains Mono', monospace", color: "#1a1a1a" }}>
+          <style>{`
+            @import url('https://fonts.googleapis.com/css2?family=Crimson+Pro:ital,wght@0,300;0,400;0,600;1,300&family=JetBrains+Mono:wght@300;400;500&display=swap');
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+            ::-webkit-scrollbar { width: 6px; }
+            ::-webkit-scrollbar-track { background: transparent; }
+            ::-webkit-scrollbar-thumb { background: #d4d0c8; border-radius: 3px; }
+            .section-btn {
+              background: none; border: none; cursor: pointer;
+              font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 500;
+              letter-spacing: 0.02em; color: #8a8a82; padding: 10px 16px;
+              border-radius: 6px; transition: all 0.15s ease;
+            }
+            .section-btn:hover { background: #edeae3; color: #1a1a1a; }
+            .section-btn.active { background: #1a1a1a; color: #f5f4ef; }
+            .tab-btn {
+              background: none; border: none; cursor: pointer;
+              font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 400;
+              letter-spacing: 0.04em; color: #8a8a82; padding: 12px 18px;
+              border-bottom: 1.5px solid transparent; transition: all 0.15s ease;
+            }
+            .tab-btn:hover { color: #1a1a1a; }
+            .tab-btn.active { color: #1a1a1a; border-bottom-color: #1a1a1a; }
+            .stat-card { background: #ffffff; border: 1px solid #e8e5de; padding: 20px 22px; border-radius: 8px; }
+            .stat-label { font-family: 'JetBrains Mono', monospace; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: #8a8a82; margin-bottom: 8px; }
+            .stat-value { font-family: 'Crimson Pro', serif; font-size: 26px; font-weight: 300; color: #1a1a1a; letter-spacing: -0.02em; }
+            .row-item {
+              display: grid; grid-template-columns: auto 1fr 1fr 1fr 1fr auto;
+              gap: 12px; padding: 12px 14px; border-bottom: 1px solid #edeae3;
+              align-items: center; cursor: pointer; transition: background 0.1s;
+              border-radius: 5px; margin-bottom: 1px;
+            }
+            .row-item:hover { background: #ffffff; }
+            .row-item.selected { background: #ffffff; box-shadow: 0 0 0 1.5px #1a1a1a; }
+            .invoice-row {
+              display: grid; grid-template-columns: 1fr 1fr 1fr 1fr auto;
+              gap: 12px; padding: 12px 14px; border-bottom: 1px solid #edeae3;
+              align-items: center; cursor: pointer; transition: background 0.1s;
+              border-radius: 5px; margin-bottom: 1px;
+            }
+            .invoice-row:hover { background: #ffffff; }
+            .invoice-row.selected { background: #ffffff; box-shadow: 0 0 0 1.5px #1a1a1a; }
+            .del-btn, .export-btn {
+              background: none; border: 1px solid #e8e5de; color: #aaa;
+              border-radius: 4px; cursor: pointer; padding: 3px 8px;
+              font-size: 13px; font-family: 'JetBrains Mono', monospace;
+              line-height: 1; transition: all 0.15s;
+            }
+            .del-btn:hover { border-color: #cc4444; color: #cc4444; background: #fff5f5; }
+            .export-btn { color: #1a1a1a; padding: 7px 14px; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; }
+            .export-btn:hover { border-color: #1a1a1a; background: #fafaf8; }
+            .drop-zone {
+              border: 1.5px dashed #d4d0c8; border-radius: 10px; padding: 56px 40px;
+              text-align: center; cursor: pointer; transition: all 0.15s ease; background: #ffffff;
+            }
+            .drop-zone:hover, .drop-zone.over { border-color: #1a1a1a; background: #fafaf8; }
+            .upload-btn, .save-btn {
+              background: #1a1a1a; color: #f5f4ef; border: none; padding: 10px 24px;
+              font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.06em;
+              text-transform: uppercase; cursor: pointer; border-radius: 6px; transition: opacity 0.15s;
+            }
+            .upload-btn { margin-top: 20px; }
+            .upload-btn:hover, .save-btn:hover { opacity: 0.75; }
+            .upload-btn:disabled, .save-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+            .detail-panel { background: #ffffff; border: 1px solid #e8e5de; border-radius: 8px; padding: 22px; margin-top: 10px; }
+            .detail-row { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #f0ece4; font-size: 13px; }
+            .detail-row:last-child { border-bottom: none; }
+            .detail-key { font-family: 'JetBrains Mono', monospace; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: #8a8a82; }
+            .detail-val { color: #1a1a1a; }
+            .emp-bar-bg { height: 2px; background: #edeae3; border-radius: 1px; margin-top: 10px; }
+            .emp-bar-fill { height: 2px; background: #1a1a1a; border-radius: 1px; transition: width 0.4s ease; }
+            .currency-pill {
+              display: inline-flex; align-items: center; gap: 6px;
+              background: #ffffff; border: 1px solid #e8e5de; border-radius: 100px;
+              padding: 5px 11px 5px 8px; font-family: 'JetBrains Mono', monospace;
+              font-size: 10px; letter-spacing: 0.06em; color: #1a1a1a; cursor: pointer; transition: all 0.15s;
+            }
+            .currency-pill:hover { border-color: #1a1a1a; }
+            .currency-pill.active { background: #1a1a1a; color: #f5f4ef; border-color: #1a1a1a; }
+            .currency-pill .flag { font-size: 13px; line-height: 1; }
+            .bank-input-row {
+              display: flex; align-items: center; gap: 12px; padding: 14px 18px;
+              background: #ffffff; border: 1px solid #e8e5de; border-radius: 8px; margin-bottom: 8px;
+            }
+            .bank-logo { font-size: 22px; width: 30px; text-align: center; }
+            .bank-name { font-family: 'Crimson Pro', serif; font-size: 15px; flex: 1; color: #1a1a1a; }
+            .bank-input {
+              width: 110px; padding: 8px 12px; border: 1px solid #e8e5de; border-radius: 6px;
+              font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #1a1a1a; background: #fafaf8;
+            }
+            .bank-input:focus { outline: none; border-color: #1a1a1a; background: #ffffff; }
+            .currency-select {
+              padding: 6px 10px; border: 1px solid #e8e5de; border-radius: 6px;
+              font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #1a1a1a;
+              background: #fafaf8; cursor: pointer;
+            }
+            .currency-select:focus { outline: none; border-color: #1a1a1a; background: #ffffff; }
+            .add-account-form {
+              border: 1.5px dashed #d4d0c8; border-radius: 8px; padding: 18px;
+              background: #fafaf8; margin-bottom: 8px;
+            }
+            .add-account-input {
+              padding: 8px 12px; border: 1px solid #e8e5de; border-radius: 6px;
+              font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #1a1a1a; background: #ffffff;
+            }
+            .add-account-input:focus { outline: none; border-color: #1a1a1a; }
+            .add-account-btn {
+              background: none; border: 1px solid #e8e5de; cursor: pointer; padding: 8px 14px;
+              border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 11px;
+              color: #8a8a82; letter-spacing: 0.04em; transition: all 0.15s;
+            }
+            .add-account-btn:hover { border-color: #1a1a1a; color: #1a1a1a; background: #ffffff; }
+            .api-key-modal {
+              position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+              background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 1000;
+            }
+            .api-key-content { background: #f5f4ef; padding: 32px; border-radius: 12px; max-width: 500px; width: 90%; }
+            .api-key-input {
+              width: 100%; padding: 12px; border: 1px solid #e8e5de; border-radius: 6px;
+              font-family: 'JetBrains Mono', monospace; font-size: 12px; margin: 16px 0;
+            }
+            .key-btn { background: none; border: none; cursor: pointer; padding: 6px 10px; border-radius: 4px; transition: all 0.15s; font-size: 16px; }
+            .key-btn:hover { background: #edeae3; }
+            .folder-btn {
+              background: none; border: 1px solid #e8e5de; cursor: pointer; padding: 5px 10px;
+              border-radius: 4px; transition: all 0.15s; font-size: 11px;
+              font-family: 'JetBrains Mono', monospace; color: #8a8a82; letter-spacing: 0.04em;
+            }
+            .folder-btn:hover { border-color: #1a1a1a; color: #1a1a1a; background: #fafaf8; }
+            .combined-banner {
+              background: #1a1a1a; color: #f5f4ef; border-radius: 8px; padding: 18px 22px;
+              display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;
+            }
+            .period-btn {
+              background: none; border: 1px solid #e8e5de; cursor: pointer; padding: 5px 11px;
+              border-radius: 4px; font-family: 'JetBrains Mono', monospace; font-size: 10px;
+              letter-spacing: 0.05em; color: #8a8a82; transition: all 0.15s;
+            }
+            .period-btn:hover { border-color: #1a1a1a; color: #1a1a1a; }
+            .period-btn.active { background: #1a1a1a; color: #f5f4ef; border-color: #1a1a1a; }
+            .months-input {
+              width: 52px; background: #ffffff; border: 1px solid #e8e5de; border-radius: 4px;
+              font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #1a1a1a;
+              padding: 4px 6px; outline: none;
+            }
+            .months-input:focus { border-color: #1a1a1a; }
+            .legend-item {
+              display: inline-flex; align-items: center; gap: 6px;
+              font-size: 10px; color: #8a8a82; letter-spacing: 0.03em;
+            }
+            .legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+            /* ── Mobile (PWA) layout ── */
+            @media (max-width: 700px) {
+              .app-header { flex-wrap: wrap; padding: 10px 12px !important; gap: 8px !important; }
+              .pay-tabbar { flex-wrap: wrap; padding: 0 12px !important; }
+              .content-pad { padding: 20px 12px !important; }
+              .upload-grid { grid-template-columns: 1fr !important; }
+              .stat-grid-4, .stat-grid-3 { grid-template-columns: repeat(2, 1fr) !important; }
+              .section-btn { padding: 8px 10px; font-size: 12px; }
+              .tab-btn { padding: 12px 10px !important; font-size: 11px; }
+              .export-btn { font-size: 9px; padding: 6px 8px; }
+            }
+          `}</style>
+
+          {/* Header */}
+          <div className="app-header" style={{ borderBottom: "1px solid #e8e5de", padding: "14px 28px", display: "flex", alignItems: "center", gap: 14, background: "#f5f4ef", position: "sticky", top: 0, zIndex: 10, WebkitAppRegion: "drag" }}>
+            <div style={{ width: 26, height: 26, background: "#1a1a1a", borderRadius: 5, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+              <span style={{ color: "#f5f4ef", fontSize: 12, fontFamily: "'Crimson Pro', serif", fontWeight: 600 }}>F</span>
+            </div>
+            <span style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 400, color: "#1a1a1a", letterSpacing: "-0.01em" }}>
+              Finance Dashboard
+            </span>
+            <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", WebkitAppRegion: "no-drag" }}>
+              {window.electronAPI && (
+                <button className="folder-btn" onClick={() => window.electronAPI.openDataFolder()} title={dataPath || "Open data folder"}>
+                  📁 Data Files
+                </button>
+              )}
+              <button className="folder-btn" onClick={exportAllJSON} title="Download all data as a single backup file (use it to move data to another device)">
+                ⬇ Backup
+              </button>
+              <label className="folder-btn" style={{ cursor: "pointer" }} title="Restore data from a backup file">
+                ⬆ Restore
+                <input type="file" accept="application/json,.json" onChange={e => { if (e.target.files[0]) importAllJSON(e.target.files[0]); e.target.value = ""; }} style={{ display: "none" }} />
+              </label>
+              <button className="key-btn" onClick={() => setShowApiKeyInput(true)} title={apiKey ? "API key configured" : "Click to set API key"}>
+                {apiKey ? "🔑" : "🔓"}
+              </button>
+              <button className={`section-btn ${activeSection === "pay" ? "active" : ""}`} onClick={() => setActiveSection("pay")}>
+                P · Pay
+              </button>
+              <button className={`section-btn ${activeSection === "banks" ? "active" : ""}`} onClick={() => setActiveSection("banks")}>
+                B · Banks
+              </button>
+              <button className={`section-btn ${activeSection === "work" ? "active" : ""}`} onClick={() => setActiveSection("work")}>
+                W · Work
+              </button>
+            </div>
+          </div>
+
+          {/* API Key Modal */}
+          {showApiKeyInput && (
+            <div className="api-key-modal" onClick={() => setShowApiKeyInput(false)}>
+              <div className="api-key-content" onClick={e => e.stopPropagation()}>
+                <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 20, fontWeight: 400, marginBottom: 8 }}>
+                  Anthropic API Key
+                </div>
+                <div style={{ fontSize: 11, color: "#8a8a82", marginBottom: 16, lineHeight: 1.6 }}>
+                  Get your API key from <span style={{ color: "#1a1a1a" }}>console.anthropic.com</span>.
+                  Used to extract data from payslips and invoices. Stored locally.
+                </div>
+                <input type="password" className="api-key-input" placeholder="sk-ant-…" value={apiKey} onChange={e => setApiKey(e.target.value)} />
+                <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
+                  <button className="export-btn" onClick={() => setShowApiKeyInput(false)}>Cancel</button>
+                  <button className="save-btn" onClick={() => { if (apiKey) { setShowApiKeyInput(false); setStatusMsg("✓ API key saved"); setTimeout(() => setStatusMsg(""), 2000); } }}>
+                    Save Key
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ── PAY SECTION (payslips + invoices) ── */}
+          {activeSection === "pay" && (
+            <>
+              <div className="pay-tabbar" style={{ borderBottom: "1px solid #e8e5de", padding: "0 28px", display: "flex", justifyContent: "space-between", alignItems: "center", background: "#f5f4ef" }}>
+                <div style={{ display: "flex" }}>
+                  {["upload", "dashboard", "records"].map(tab => (
+                    <button key={tab} className={`tab-btn ${activeTab === tab ? "active" : ""}`} onClick={() => setActiveTab(tab)}>
+                      {tab.charAt(0).toUpperCase() + tab.slice(1)}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 8, padding: "8px 0" }}>
+                  <button className="export-btn" onClick={exportPayslipsCSV}>Export Payslips</button>
+                  <label className="export-btn" style={{ cursor: "pointer" }}>
+                    Import Payslips
+                    <input type="file" accept=".csv" onChange={e => e.target.files[0] && importPayslipsCSV(e.target.files[0])} style={{ display: "none" }} />
+                  </label>
+                  <button className="export-btn" onClick={exportInvoicesCSV}>Export Invoices</button>
+                </div>
+              </div>
+
+              <div className="content-pad" style={{ padding: "32px 28px", maxWidth: 860, margin: "0 auto" }}>
+                {activeTab === "upload" && (
+                  <div>
+                    <div style={{ marginBottom: 24 }}>
+                      <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 22, fontWeight: 300, color: "#1a1a1a", marginBottom: 6 }}>
+                        Add Payslips &amp; Invoices
+                      </div>
+                      <div style={{ fontSize: 11, color: "#8a8a82", lineHeight: 1.7 }}>
+                        Upload PDFs — Claude extracts the details automatically. Payslips on the left, tax invoices on the right.
+                        {!apiKey && <span style={{ color: "#cc4444", display: "block", marginTop: 4 }}>⚠️ Click the key icon (🔓) in the header to set your API key first.</span>}
+                      </div>
+                    </div>
+                    <div className="upload-grid" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#8a8a82", letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 8 }}>Payslips</div>
+                        <label
+                          className={`drop-zone ${dragOver ? "over" : ""}`}
+                          onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+                          onDragLeave={() => setDragOver(false)}
+                          onDrop={onDrop}
+                          style={{ display: "block" }}
+                        >
+                          <input type="file" accept=".pdf,application/pdf,image/*" multiple onChange={onFileInput} style={{ display: "none" }} disabled={uploading || !apiKey} />
+                          <div style={{ fontSize: 22, marginBottom: 10, opacity: 0.2 }}>↑</div>
+                          <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, color: "#1a1a1a", marginBottom: 4, fontWeight: 300 }}>
+                            {uploading ? statusMsg || "Processing…" : "Drop payslip PDFs or photos here"}
+                          </div>
+                          <div style={{ fontSize: 10, color: "#8a8a82", letterSpacing: "0.06em" }}>OR CLICK TO BROWSE</div>
+                          {!uploading && <button className="upload-btn" onClick={e => e.preventDefault()} disabled={!apiKey}>Select PDFs</button>}
+                        </label>
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 10, color: "#8a8a82", letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 8 }}>Tax Invoices</div>
+                        <label
+                          className={`drop-zone ${invoiceDragOver ? "over" : ""}`}
+                          onDragOver={e => { e.preventDefault(); setInvoiceDragOver(true); }}
+                          onDragLeave={() => setInvoiceDragOver(false)}
+                          onDrop={onInvoiceDrop}
+                          style={{ display: "block" }}
+                        >
+                          <input type="file" accept=".pdf,application/pdf,image/*" multiple onChange={onInvoiceFileInput} style={{ display: "none" }} disabled={invoiceUploading || !apiKey} />
+                          <div style={{ fontSize: 22, marginBottom: 10, opacity: 0.2 }}>↑</div>
+                          <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, color: "#1a1a1a", marginBottom: 4, fontWeight: 300 }}>
+                            {invoiceUploading ? invoiceStatusMsg || "Processing…" : "Drop invoice PDFs or photos here"}
+                          </div>
+                          <div style={{ fontSize: 10, color: "#8a8a82", letterSpacing: "0.06em" }}>OR CLICK TO BROWSE</div>
+                          {!invoiceUploading && <button className="upload-btn" onClick={e => e.preventDefault()} disabled={!apiKey}>Select PDFs</button>}
+                        </label>
+                      </div>
+                    </div>
+                    {statusMsg && !uploading && (
+                      <div style={{ marginTop: 14, padding: "10px 14px", background: "#f0faf0", border: "1px solid #c8e6c8", borderRadius: 6, fontSize: 11, color: "#2d7a2d" }}>
+                        {statusMsg}
+                      </div>
+                    )}
+                    {invoiceStatusMsg && !invoiceUploading && (
+                      <div style={{ marginTop: 14, padding: "10px 14px", background: "#f0faf0", border: "1px solid #c8e6c8", borderRadius: 6, fontSize: 11, color: "#2d7a2d" }}>
+                        {invoiceStatusMsg}
+                      </div>
+                    )}
+                    {dataPath && (
+                      <div style={{ marginTop: 16, padding: "10px 14px", background: "#ffffff", border: "1px solid #e8e5de", borderRadius: 6, fontSize: 10, color: "#8a8a82", letterSpacing: "0.03em" }}>
+                        Data saved to: <span style={{ color: "#1a1a1a" }}>{dataPath}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === "dashboard" && (
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 12 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                        <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 22, fontWeight: 300, color: "#1a1a1a" }}>Summary</div>
+                        <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                          {[
+                            { value: "all", label: "All Time" },
+                            { value: "custom", label: "Custom" },
+                          ].map(({ value, label }) => (
+                            <button key={value} className={`period-btn ${payPeriod === value ? "active" : ""}`} onClick={() => setPayPeriod(value)}>
+                              {label}
+                            </button>
+                          ))}
+                          {payPeriod === "custom" && (
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", marginLeft: 6 }}>
+                              <span style={{ fontSize: 10, color: "#8a8a82" }}>last</span>
+                              <input
+                                type="number" min="1" max="120" className="months-input" value={customMonths}
+                                onChange={e => setCustomMonths(Math.max(1, Math.min(120, Number(e.target.value) || 1)))}
+                              />
+                              <span style={{ fontSize: 10, color: "#8a8a82" }}>month{customMonths !== 1 ? "s" : ""}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <span style={{ fontSize: 9, color: "#8a8a82", letterSpacing: "0.08em", textTransform: "uppercase", marginRight: 4 }}>Show in</span>
+                        {availableCurrencies.map(cur => (
+                          <button key={cur} className={`currency-pill ${displayCurrency === cur ? "active" : ""}`} onClick={() => setDisplayCurrency(cur)}>
+                            <span className="flag">{CURRENCY_FLAGS[cur] || "🏳️"}</span>{cur}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {entries.length === 0 && invoices.length === 0 ? (
+                      <div style={{ color: "#8a8a82", fontSize: 12, textAlign: "center", padding: "60px 0" }}>
+                        No payslips or invoices yet — upload some to see your summary.
+                      </div>
+                    ) : (
+                      <>
+                        {/* Combined income banner if invoices also exist */}
+                        {invoices.length > 0 && (
+                          <div className="combined-banner">
+                            <div>
+                              <div style={{ fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase", opacity: 0.6, marginBottom: 6 }}>Combined Gross Income (Payslips + Invoices)</div>
+                              <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 30, fontWeight: 300, letterSpacing: "-0.02em" }}>{formatCurrency(combinedGross, displayCurrency)}</div>
+                            </div>
+                            <div style={{ textAlign: "right", opacity: 0.7, fontSize: 11 }}>
+                              <div>Payslips: {formatCurrency(totalGross, displayCurrency)}</div>
+                              <div style={{ marginTop: 4 }}>Invoices: {formatCurrency(totalInvoiced, displayCurrency)}</div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="stat-grid-4" style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10, marginBottom: 24 }}>
+                          {[
+                            { label: "Total Gross", value: formatCurrency(totalGross, displayCurrency) },
+                            { label: "Total Net", value: formatCurrency(totalNet, displayCurrency) },
+                            { label: "Tax Withheld", value: formatCurrency(totalTax, displayCurrency) },
+                            { label: "Super", value: formatCurrency(totalSuper, displayCurrency) },
+                          ].map(({ label, value }) => (
+                            <div key={label} className="stat-card">
+                              <div className="stat-label">{label}</div>
+                              <div className="stat-value">{value}</div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {invoices.length > 0 && (
+                          <div className="stat-grid-3" style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 24 }}>
+                            {[
+                              { label: "Total Invoiced (inc. GST)", value: formatCurrency(totalInvoiced, displayCurrency) },
+                              { label: "GST Component", value: formatCurrency(totalInvoiceGst, displayCurrency) },
+                              { label: "Ex-GST Total", value: formatCurrency(totalInvoiceSubtotal || (totalInvoiced - totalInvoiceGst), displayCurrency) },
+                            ].map(({ label, value }) => (
+                              <div key={label} className="stat-card">
+                                <div className="stat-label">{label}</div>
+                                <div className="stat-value">{value}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Earnings by month — stacked bars, hover for detail */}
+                        {monthlyData.length > 0 && (
+                          <div className="stat-card" style={{ marginBottom: 24, padding: "18px 18px 12px" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+                              <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 300, color: "#1a1a1a" }}>Earnings by Month</div>
+                              <div style={{ display: "flex", gap: 16, alignItems: "center" }}>
+                                <span className="legend-item"><span className="legend-swatch" style={{ background: "#3b6ea5" }} />Payslips (gross)</span>
+                                <span className="legend-item"><span className="legend-swatch" style={{ background: "#2d7a2d" }} />Invoices</span>
+                              </div>
+                            </div>
+                            <div style={{ position: "relative" }} onMouseLeave={() => setHoverMonthIdx(null)}>
+                              {(() => {
+                                const CW = 800, CH = 230, padL = 54, padR = 8, padT = 12, padB = 24;
+                                const plotW = CW - padL - padR, plotH = CH - padT - padB;
+                                const rawMax = Math.max(...monthlyData.map(m => m.total), 1);
+                                const pow = Math.pow(10, Math.floor(Math.log10(rawMax)));
+                                const niceMax = [1, 2, 2.5, 5, 10].map(f => f * pow).find(c => rawMax <= c) || rawMax;
+                                const yPos = v => padT + plotH - (v / niceMax) * plotH;
+                                const n = monthlyData.length;
+                                const band = plotW / n;
+                                const barW = Math.min(band * 0.62, 44);
+                                const ticks = [0, 0.25, 0.5, 0.75, 1].map(t => t * niceMax);
+                                const labelEvery = Math.ceil(n / 10);
+                                const fmtTick = v => v >= 1000 ? `${Math.round(v / 100) / 10}k` : String(Math.round(v));
+                                const topRounded = (x0, yTop, w, h, r) => {
+                                  const rr = Math.min(r, h, w / 2);
+                                  return `M ${x0} ${yTop + h} L ${x0} ${yTop + rr} Q ${x0} ${yTop} ${x0 + rr} ${yTop} L ${x0 + w - rr} ${yTop} Q ${x0 + w} ${yTop} ${x0 + w} ${yTop + rr} L ${x0 + w} ${yTop + h} Z`;
+                                };
+                                return (
+                                  <svg viewBox={`0 0 ${CW} ${CH}`} style={{ width: "100%", display: "block" }}>
+                                    {ticks.map((t, i) => (
+                                      <g key={i}>
+                                        <line x1={padL} x2={CW - padR} y1={yPos(t)} y2={yPos(t)} stroke="#e8e5de" strokeWidth={i === 0 ? 1.5 : 1} />
+                                        <text x={padL - 8} y={yPos(t) + 3} textAnchor="end" fontSize="9" fill="#8a8a82" fontFamily="'JetBrains Mono', monospace">{fmtTick(t)}</text>
+                                      </g>
+                                    ))}
+                                    {monthlyData.map((m, i) => {
+                                      const bx = padL + i * band + (band - barW) / 2;
+                                      const dim = hoverMonthIdx != null && hoverMonthIdx !== i;
+                                      const pH = (m.payslips / niceMax) * plotH;
+                                      const iH = (m.invoices / niceMax) * plotH;
+                                      const pTop = padT + plotH - pH;
+                                      const gap = pH > 0 && iH > 0 ? 2 : 0;
+                                      const iTop = pTop - gap - iH;
+                                      return (
+                                        <g key={m.key} opacity={dim ? 0.35 : 1} style={{ transition: "opacity 0.12s" }}>
+                                          {pH > 0 && (iH > 0
+                                            ? <rect x={bx} y={pTop} width={barW} height={pH} fill="#3b6ea5" />
+                                            : <path d={topRounded(bx, pTop, barW, pH, 4)} fill="#3b6ea5" />)}
+                                          {iH > 0 && <path d={topRounded(bx, iTop, barW, iH, 4)} fill="#2d7a2d" />}
+                                          {i % labelEvery === 0 && (
+                                            <text x={padL + i * band + band / 2} y={CH - 8} textAnchor="middle" fontSize="9" fill="#8a8a82" fontFamily="'JetBrains Mono', monospace">{m.label}</text>
+                                          )}
+                                          <rect x={padL + i * band} y={padT} width={band} height={plotH} fill="transparent" onMouseEnter={() => setHoverMonthIdx(i)} />
+                                        </g>
+                                      );
+                                    })}
+                                  </svg>
+                                );
+                              })()}
+                              {hoverMonthIdx != null && monthlyData[hoverMonthIdx] && (
+                                <div style={{
+                                  position: "absolute", top: 4,
+                                  left: `${((54 + (hoverMonthIdx + 0.5) * ((800 - 62) / monthlyData.length)) / 800) * 100}%`,
+                                  transform: "translateX(-50%)", background: "#1a1a1a", color: "#f5f4ef",
+                                  borderRadius: 6, padding: "8px 12px", fontSize: 10, whiteSpace: "nowrap", pointerEvents: "none", zIndex: 5, lineHeight: 1.8,
+                                }}>
+                                  <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 13, marginBottom: 2 }}>
+                                    {new Date(monthlyData[hoverMonthIdx].key + "-01").toLocaleDateString("en-AU", { month: "long", year: "numeric" })}
+                                  </div>
+                                  <div><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: 2, background: "#3b6ea5", marginRight: 6 }} />Payslips {formatCurrency(monthlyData[hoverMonthIdx].payslips, displayCurrency)}</div>
+                                  <div><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: 2, background: "#2d7a2d", marginRight: 6 }} />Invoices {formatCurrency(monthlyData[hoverMonthIdx].invoices, displayCurrency)}</div>
+                                  <div style={{ borderTop: "1px solid rgba(245,244,239,0.25)", marginTop: 3, paddingTop: 3 }}>Total {formatCurrency(monthlyData[hoverMonthIdx].total, displayCurrency)}</div>
+                                </div>
+                              )}
+                            </div>
+                            <div style={{ display: "flex", gap: 24, marginTop: 10, fontSize: 10, color: "#8a8a82" }}>
+                              <span>Avg / month <span style={{ color: "#1a1a1a" }}>{formatCurrency(monthlyAvg, displayCurrency)}</span></span>
+                              {bestMonth && <span>Best month <span style={{ color: "#1a1a1a" }}>{bestMonth.label} · {formatCurrency(bestMonth.total, displayCurrency)}</span></span>}
+                            </div>
+                          </div>
+                        )}
+
+                        <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 300, color: "#1a1a1a", marginBottom: 12 }}>By Employer</div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {Object.entries(byEmployer).sort((a, b) => b[1].gross - a[1].gross).map(([emp, data]) => (
+                            <div key={emp} className="stat-card">
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                                <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#1a1a1a", display: "flex", alignItems: "center", gap: 8 }}>
+                                  <span style={{ fontSize: 17 }}>{data.flag}</span>
+                                  {emp}
+                                  <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, color: "#8a8a82", letterSpacing: "0.06em", marginLeft: 4 }}>({data.currency || "—"})</span>
+                                </div>
+                                <div style={{ fontSize: 10, color: "#8a8a82" }}>{data.count} payslip{data.count !== 1 ? "s" : ""}</div>
+                              </div>
+                              <div style={{ display: "flex", gap: 28, marginTop: 10 }}>
+                                <div>
+                                  <div className="stat-label">Gross</div>
+                                  <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 18, fontWeight: 300, color: "#1a1a1a" }}>{formatCurrency(data.gross, displayCurrency)}</div>
+                                </div>
+                                <div>
+                                  <div className="stat-label">Net</div>
+                                  <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 18, fontWeight: 300, color: "#2d7a2d" }}>{formatCurrency(data.net, displayCurrency)}</div>
+                                </div>
+                              </div>
+                              <div className="emp-bar-bg">
+                                <div className="emp-bar-fill" style={{ width: `${Math.round((data.gross / totalGross) * 100)}%` }} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {Object.keys(byClient).length > 0 && (
+                          <>
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 300, color: "#1a1a1a", marginBottom: 12, marginTop: 24 }}>By Client (Invoices)</div>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                              {Object.entries(byClient).sort((a, b) => b[1].total - a[1].total).map(([client, data]) => (
+                                <div key={client} className="stat-card">
+                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                                    <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#1a1a1a" }}>{client}</div>
+                                    <div style={{ fontSize: 10, color: "#8a8a82" }}>{data.count} invoice{data.count !== 1 ? "s" : ""}</div>
+                                  </div>
+                                  <div style={{ display: "flex", gap: 28, marginTop: 10 }}>
+                                    <div>
+                                      <div className="stat-label">Total (inc. GST)</div>
+                                      <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 18, fontWeight: 300, color: "#1a1a1a" }}>{formatCurrency(data.total, displayCurrency)}</div>
+                                    </div>
+                                    {data.gst > 0 && (
+                                      <div>
+                                        <div className="stat-label">GST</div>
+                                        <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 18, fontWeight: 300, color: "#8a8a82" }}>{formatCurrency(data.gst, displayCurrency)}</div>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="emp-bar-bg">
+                                    <div className="emp-bar-fill" style={{ width: `${Math.round((data.total / totalInvoiced) * 100)}%` }} />
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </>
+                        )}
+
+                        <div style={{ marginTop: 16, padding: "11px 16px", background: "#ffffff", border: "1px solid #e8e5de", borderRadius: 8, fontSize: 11, color: "#8a8a82", display: "flex", gap: 24, flexWrap: "wrap" }}>
+                          <span>Tax rate <span style={{ color: "#1a1a1a" }}>{totalGross ? ((totalTax / totalGross) * 100).toFixed(1) : 0}%</span></span>
+                          <span>Payslips <span style={{ color: "#1a1a1a" }}>{filteredEntries.length}{payPeriod !== "all" ? ` of ${entries.length}` : ""}</span></span>
+                          <span>Invoices <span style={{ color: "#1a1a1a" }}>{filteredInvoices.length}{payPeriod !== "all" ? ` of ${invoices.length}` : ""}</span></span>
+                          <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.6 }}>
+                            {ratesLoading ? "Fetching rates…" : "FX rates updated daily"}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === "records" && (
+                  <div>
+                    <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 22, fontWeight: 300, color: "#1a1a1a", marginBottom: 24 }}>Payslips</div>
+                    {entries.length === 0 ? (
+                      <div style={{ color: "#8a8a82", fontSize: 12, textAlign: "center", padding: "30px 0" }}>No payslips yet.</div>
+                    ) : (
+                      <>
+                        <div style={{ display: "grid", gridTemplateColumns: "auto 1fr 1fr 1fr 1fr auto", gap: 12, padding: "6px 14px", marginBottom: 4 }}>
+                          {["", "Employer", "Pay Date", "Gross", "Net", ""].map((h, i) => (
+                            <div key={i} style={{ fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase", color: "#8a8a82" }}>{h}</div>
+                          ))}
+                        </div>
+                        {sorted.map(entry => (
+                          <div key={entry.id} className={`row-item ${selected?.id === entry.id ? "selected" : ""}`} onClick={() => setSelected(selected?.id === entry.id ? null : entry)}>
+                            <div style={{ fontSize: 16, lineHeight: 1 }}>{getFlag(entry)}</div>
+                            <div style={{ color: "#1a1a1a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13 }}>{entry.employer || "Unknown"}</div>
+                            <div style={{ fontSize: 11, color: "#8a8a82" }}>{formatDate(entry.payDate)}</div>
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#1a1a1a" }}>{formatCurrency(entry.grossPay, entry.currency)}</div>
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#2d7a2d" }}>{formatCurrency(entry.netPay, entry.currency)}</div>
+                            <button className="del-btn" onClick={e => { e.stopPropagation(); deleteEntry(entry.id); }}>×</button>
+                          </div>
+                        ))}
+                        {selected && (
+                          <div className="detail-panel">
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, color: "#1a1a1a", marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
+                              <span style={{ fontSize: 18 }}>{getFlag(selected)}</span>
+                              {selected.employer || "Unknown Employer"}
+                            </div>
+                            {[
+                              ["File", selected.fileName],
+                              ["Currency", selected.currency || "—"],
+                              ["Pay Period", selected.payPeriodStart && selected.payPeriodEnd ? `${formatDate(selected.payPeriodStart)} – ${formatDate(selected.payPeriodEnd)}` : "—"],
+                              ["Pay Date", formatDate(selected.payDate)],
+                              ["Gross Pay", formatCurrency(selected.grossPay, selected.currency)],
+                              ["Net Pay", formatCurrency(selected.netPay, selected.currency)],
+                              ["Tax Withheld", formatCurrency(selected.taxWithheld, selected.currency)],
+                              ["Super", formatCurrency(selected.superContributions, selected.currency)],
+                              ["Notes", selected.notes || "—"],
+                            ].map(([k, v]) => (
+                              <div className="detail-row" key={k}>
+                                <div className="detail-key">{k}</div>
+                                <div className="detail-val">{v}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 22, fontWeight: 300, color: "#1a1a1a", margin: "36px 0 24px" }}>Invoices</div>
+                    {invoices.length === 0 ? (
+                      <div style={{ color: "#8a8a82", fontSize: 12, textAlign: "center", padding: "30px 0" }}>No invoices yet.</div>
+                    ) : (
+                      <>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr auto", gap: 12, padding: "6px 14px", marginBottom: 4 }}>
+                          {["Client", "Invoice Date", "Subtotal", "Total (inc. GST)", ""].map((h, i) => (
+                            <div key={i} style={{ fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase", color: "#8a8a82" }}>{h}</div>
+                          ))}
+                        </div>
+                        {sortedInvoices.map(inv => (
+                          <div key={inv.id} className={`invoice-row ${selectedInvoice?.id === inv.id ? "selected" : ""}`} onClick={() => setSelectedInvoice(selectedInvoice?.id === inv.id ? null : inv)}>
+                            <div style={{ color: "#1a1a1a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13 }}>{inv.client || "Unknown"}</div>
+                            <div style={{ fontSize: 11, color: "#8a8a82" }}>{formatDate(inv.invoiceDate)}</div>
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#8a8a82" }}>{formatCurrency(inv.subtotal, inv.currency)}</div>
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#1a1a1a" }}>{formatCurrency(inv.total || inv.subtotal, inv.currency)}</div>
+                            <button className="del-btn" onClick={e => { e.stopPropagation(); deleteInvoice(inv.id); }}>×</button>
+                          </div>
+                        ))}
+                        {selectedInvoice && (
+                          <div className="detail-panel">
+                            <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, color: "#1a1a1a", marginBottom: 16 }}>
+                              {selectedInvoice.client || "Unknown Client"}
+                            </div>
+                            {[
+                              ["File", selectedInvoice.fileName],
+                              ["Invoice Number", selectedInvoice.invoiceNumber || "—"],
+                              ["Invoice Date", formatDate(selectedInvoice.invoiceDate)],
+                              ["Currency", selectedInvoice.currency || "—"],
+                              ["Subtotal (ex GST)", formatCurrency(selectedInvoice.subtotal, selectedInvoice.currency)],
+                              ["GST", formatCurrency(selectedInvoice.gst, selectedInvoice.currency)],
+                              ["Total (inc. GST)", formatCurrency(selectedInvoice.total || selectedInvoice.subtotal, selectedInvoice.currency)],
+                              ["Notes", selectedInvoice.notes || "—"],
+                            ].map(([k, v]) => (
+                              <div className="detail-row" key={k}>
+                                <div className="detail-key">{k}</div>
+                                <div className="detail-val">{v}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ── BANKS SECTION ── */}
+          {activeSection === "banks" && (
+            <div className="content-pad" style={{ padding: "32px 28px", maxWidth: 860, margin: "0 auto" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 32 }}>
+                <div>
+                  <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 22, fontWeight: 300, color: "#1a1a1a", marginBottom: 6 }}>Bank Accounts</div>
+                  <div style={{ fontSize: 11, color: "#8a8a82", lineHeight: 1.7 }}>Enter current balances to track total savings over time. Add or remove accounts as needed.</div>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="export-btn" onClick={exportBankSnapshotsCSV}>Export CSV</button>
+                  <label className="export-btn" style={{ cursor: "pointer" }}>
+                    Import CSV
+                    <input type="file" accept=".csv" onChange={e => e.target.files[0] && importBankSnapshotsCSV(e.target.files[0])} style={{ display: "none" }} />
+                  </label>
+                </div>
+              </div>
+
+              {/* Account balance inputs */}
+              <div style={{ marginBottom: 16 }}>
+                {accounts.map(account => (
+                  <div key={account.id} className="bank-input-row">
+                    <div className="bank-logo">{account.emoji}</div>
+                    <div className="bank-name">{account.name}</div>
+                    <input
+                      type="number" className="bank-input" placeholder="0.00"
+                      value={currentBalances[account.id]?.amount || ""}
+                      onChange={e => setCurrentBalances({ ...currentBalances, [account.id]: { ...currentBalances[account.id], amount: e.target.value } })}
+                    />
+                    <select
+                      className="currency-select"
+                      value={currentBalances[account.id]?.currency || account.defaultCurrency}
+                      onChange={e => setCurrentBalances({ ...currentBalances, [account.id]: { ...currentBalances[account.id], currency: e.target.value } })}
+                    >
+                      {AVAILABLE_CURRENCIES.map(cur => <option key={cur} value={cur}>{cur}</option>)}
+                    </select>
+                    <button className="del-btn" onClick={() => deleteAccount(account.id)} title="Remove account" style={{ marginLeft: 4 }}>×</button>
+                  </div>
+                ))}
+
+                {/* Add account form */}
+                {showAddAccount ? (
+                  <div className="add-account-form">
+                    <div style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase", color: "#8a8a82", marginBottom: 12 }}>New Account</div>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                      <input
+                        className="add-account-input" placeholder="Emoji" maxLength={4}
+                        value={newAccount.emoji}
+                        onChange={e => setNewAccount({ ...newAccount, emoji: e.target.value })}
+                        style={{ width: 56, textAlign: "center", fontSize: 18 }}
+                      />
+                      <input
+                        className="add-account-input" placeholder="Account name (e.g. Up Bank)"
+                        value={newAccount.name}
+                        onChange={e => setNewAccount({ ...newAccount, name: e.target.value })}
+                        style={{ flex: 1, minWidth: 160 }}
+                      />
+                      <select
+                        className="currency-select"
+                        value={newAccount.defaultCurrency}
+                        onChange={e => setNewAccount({ ...newAccount, defaultCurrency: e.target.value })}
+                      >
+                        {AVAILABLE_CURRENCIES.map(cur => <option key={cur} value={cur}>{cur}</option>)}
+                      </select>
+                      <button className="save-btn" onClick={addAccount} style={{ padding: "8px 18px" }}>Add</button>
+                      <button className="add-account-btn" onClick={() => setShowAddAccount(false)}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button className="add-account-btn" onClick={() => setShowAddAccount(true)} style={{ width: "100%", padding: "12px", marginBottom: 8 }}>
+                    + Add Account
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
+                <button className="save-btn" onClick={saveSnapshot} disabled={accounts.length === 0}>Save Snapshot</button>
+                {statusMsg && <div style={{ fontSize: 11, color: "#2d7a2d" }}>{statusMsg}</div>}
+              </div>
+
+              {/* Current total preview */}
+              {currentTotal > 0 && (
+                <div style={{ marginBottom: 32, padding: "16px 20px", background: "#ffffff", border: "1px solid #e8e5de", borderRadius: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: "#8a8a82", letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: 6 }}>Current Total</div>
+                      <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 28, color: "#1a1a1a", fontWeight: 300 }}>{formatCurrency(currentTotal, displayCurrency)}</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <span style={{ fontSize: 9, color: "#8a8a82", letterSpacing: "0.08em", textTransform: "uppercase", marginRight: 4 }}>Show in</span>
+                      {AVAILABLE_CURRENCIES.map(cur => (
+                        <button key={cur} className={`currency-pill ${displayCurrency === cur ? "active" : ""}`} onClick={() => setDisplayCurrency(cur)}>
+                          <span className="flag">{CURRENCY_FLAGS[cur] || "🏳️"}</span>{cur}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Wealth over time */}
+              {snapshotTotals.length > 0 && (
+                <>
+                  <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 300, color: "#1a1a1a", marginBottom: 16 }}>Wealth Over Time</div>
+                  <div style={{ background: "#ffffff", border: "1px solid #e8e5de", borderRadius: 8, padding: 24, marginBottom: 24 }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      {snapshotTotals.map((snap, i) => (
+                        <React.Fragment key={snap.id}>
+                          {i > 0 && snapshotIntervals[i] && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 18, padding: "0 0 0 92px", fontSize: 10, color: "#8a8a82", fontFamily: "'JetBrains Mono', monospace" }}>
+                              <span style={{ opacity: 0.6 }}>↓ {snapshotIntervals[i].days}d</span>
+                              <span>made <span style={{ color: "#2d7a2d" }}>{formatCurrency(snapshotIntervals[i].income, displayCurrency)}</span></span>
+                              <span>spent <span style={{ color: "#cc4444" }}>{formatCurrency(snapshotIntervals[i].spent, displayCurrency)}</span></span>
+                              <span>saved <span style={{ color: snapshotIntervals[i].delta >= 0 ? "#2d7a2d" : "#cc4444" }}>{snapshotIntervals[i].delta >= 0 ? "+" : "−"}{formatCurrency(Math.abs(snapshotIntervals[i].delta), displayCurrency)}</span></span>
+                            </div>
+                          )}
+                          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                            <div style={{ fontSize: 10, color: "#8a8a82", fontFamily: "'JetBrains Mono', monospace", width: 80 }}>{formatDate(snap.date)}</div>
+                            <div style={{ flex: 1, background: "#edeae3", height: 28, borderRadius: 4, overflow: "hidden", position: "relative" }}>
+                              <div style={{ background: "#1a1a1a", height: "100%", width: `${(snap.total / maxTotal) * 100}%`, transition: "width 0.4s ease", display: "flex", alignItems: "center", paddingLeft: 12 }}>
+                                <span style={{ fontFamily: "'Crimson Pro', serif", fontSize: 14, color: "#f5f4ef", fontWeight: 400 }}>{formatCurrency(snap.total, displayCurrency)}</span>
+                              </div>
+                            </div>
+                            <button className="del-btn" onClick={() => deleteSnapshot(snap.id)}>×</button>
+                          </div>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Made / spent / saved since the previous snapshot */}
+                  {latestInterval && (
+                    <>
+                      <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, fontWeight: 300, color: "#1a1a1a", marginBottom: 12 }}>
+                        Since Previous Snapshot <span style={{ fontSize: 11, color: "#8a8a82", fontFamily: "'JetBrains Mono', monospace" }}>({latestInterval.days} days)</span>
+                      </div>
+                      <div className="stat-grid-3" style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 24 }}>
+                        <div className="stat-card">
+                          <div className="stat-label">Money In (payslips, net)</div>
+                          <div className="stat-value" style={{ color: "#2d7a2d" }}>{formatCurrency(latestInterval.income, displayCurrency)}</div>
+                        </div>
+                        <div className="stat-card">
+                          <div className="stat-label">Money Spent</div>
+                          <div className="stat-value" style={{ color: "#cc4444" }}>{formatCurrency(latestInterval.spent, displayCurrency)}</div>
+                        </div>
+                        <div className="stat-card">
+                          <div className="stat-label">Savings Change</div>
+                          <div className="stat-value" style={{ color: latestInterval.delta >= 0 ? "#2d7a2d" : "#cc4444" }}>
+                            {latestInterval.delta >= 0 ? "+" : "−"}{formatCurrency(Math.abs(latestInterval.delta), displayCurrency)}
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {/* Latest snapshot breakdown */}
+                  <div className="stat-card">
+                    <div style={{ fontSize: 10, color: "#8a8a82", marginBottom: 12, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                      Latest Snapshot · {formatDate(snapshotTotals[snapshotTotals.length - 1].date)}
+                    </div>
+                    {Object.entries(snapshotTotals[snapshotTotals.length - 1].balances || {}).map(([accountId, data]) => {
+                      if (!data || !data.amount) return null;
+                      const account = accounts.find(a => a.id === accountId) || { name: accountId, emoji: "🏦" };
+                      return (
+                        <div key={accountId} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: "1px solid #f0ece4" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span style={{ fontSize: 18 }}>{account.emoji}</span>
+                            <span style={{ fontSize: 13 }}>{account.name}</span>
+                          </div>
+                          <span style={{ fontFamily: "'Crimson Pro', serif", fontSize: 15, color: "#1a1a1a" }}>{formatCurrency(data.amount, data.currency)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {activeSection === "work" && (
+            <>
+              <div className="pay-tabbar" style={{ borderBottom: "1px solid #e8e5de", padding: "0 28px", display: "flex", justifyContent: "space-between", alignItems: "center", background: "#f5f4ef" }}>
+                <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 16, padding: "12px 0" }}>Work Calendar</div>
+                <div style={{ display: "flex", gap: 8, padding: "8px 0" }}>
+                  <button className="export-btn" onClick={() => setEditingShift({ currency: "AUD" })}>+ Add shift</button>
+                </div>
+              </div>
+
+              <div style={{ padding: "24px 28px", maxWidth: 980, margin: "0 auto" }}>
+                <div
+                  className={`drop-zone ${shiftDragOver ? "over" : ""}`}
+                  onDragOver={e => { e.preventDefault(); setShiftDragOver(true); }}
+                  onDragLeave={() => setShiftDragOver(false)}
+                  onDrop={onShiftDrop}
+                  style={{ marginBottom: 18 }}
+                >
+                  <div style={{ fontSize: 13, color: "#1a1a1a", marginBottom: 6 }}>Drag locum confirmation PDFs here</div>
+                  <div style={{ fontSize: 11, color: "#8a8a82", lineHeight: 1.7 }}>
+                    Claude reads the date, shift times &amp; rate — you review before it's saved.
+                    {!apiKey && <span style={{ color: "#cc4444", display: "block", marginTop: 4 }}>⚠️ Set your API key (🔓 in the header) first.</span>}
+                  </div>
+                  <label className="export-btn" style={{ cursor: "pointer", display: "inline-block", marginTop: 12 }}>
+                    Choose PDF…
+                    <input type="file" accept=".pdf,application/pdf,image/*" multiple onChange={onShiftFileInput} style={{ display: "none" }} />
+                  </label>
+                </div>
+                {shiftStatusMsg && <div style={{ fontSize: 12, color: shiftUploading ? "#8a8a82" : "#5a8a5a", marginBottom: 14 }}>{shiftUploading ? "⏳ " : ""}{shiftStatusMsg}</div>}
+
+                {(() => {
+                  const { year, month } = workMonth;
+                  const pad = n => String(n).padStart(2, "0");
+                  const monthName = new Date(year, month, 1).toLocaleString("en-AU", { month: "long", year: "numeric" });
+                  const firstDow = new Date(year, month, 1).getDay();
+                  const offset = (firstDow + 6) % 7; // Monday-first
+                  const daysInMonth = new Date(year, month + 1, 0).getDate();
+                  const monthPrefix = `${year}-${pad(month + 1)}`;
+                  const byDate = {};
+                  shifts.forEach(s => { if (s.date) (byDate[s.date] = byDate[s.date] || []).push(s); });
+                  const monthShifts = shifts.filter(s => (s.date || "").startsWith(monthPrefix));
+                  const totHours = monthShifts.reduce((t, s) => t + (Number(s.hours) || 0), 0);
+                  const totPay = monthShifts.reduce((t, s) => { const p = shiftTotalPay(s); return t + (p || 0); }, 0);
+                  const cells = [];
+                  for (let i = 0; i < offset; i++) cells.push(null);
+                  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+                  const goMonth = delta => setWorkMonth(m => { const d = new Date(m.year, m.month + delta, 1); return { year: d.getFullYear(), month: d.getMonth() }; });
+                  return (
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+                        <button className="export-btn" onClick={() => goMonth(-1)}>‹ Prev</button>
+                        <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 20, color: "#1a1a1a" }}>{monthName}</div>
+                        <button className="export-btn" onClick={() => goMonth(1)}>Next ›</button>
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 5, marginBottom: 5 }}>
+                        {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(w => (
+                          <div key={w} style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: 0.5, color: "#8a8a82", textAlign: "center" }}>{w}</div>
+                        ))}
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 5 }}>
+                        {cells.map((d, i) => {
+                          if (d === null) return <div key={"e" + i} />;
+                          const ds = `${monthPrefix}-${pad(d)}`;
+                          const dayShifts = byDate[ds] || [];
+                          return (
+                            <div key={ds} onClick={() => setEditingShift({ date: ds, currency: "AUD" })}
+                              style={{ minHeight: 90, border: "1px solid #e8e5de", borderRadius: 8, padding: 6, background: dayShifts.length ? "#fffdf6" : "#fff", cursor: "pointer", display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div style={{ fontSize: 11, color: "#8a8a82", fontWeight: 600 }}>{d}</div>
+                              {dayShifts.map(s => (
+                                <div key={s.id} title="Click to edit" onClick={e => { e.stopPropagation(); setEditingShift(s); }}
+                                  style={{ background: "#1a1a1a", color: "#f5f4ef", borderRadius: 5, padding: "4px 6px", fontSize: 10, lineHeight: 1.35 }}>
+                                  <div style={{ fontWeight: 600 }}>{s.startTime || "?"}–{s.endTime || "?"}</div>
+                                  <div style={{ color: "#cfc9bb" }}>{shiftRateLabel(s)}</div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div style={{ marginTop: 16, display: "flex", gap: 18, flexWrap: "wrap", fontSize: 12, color: "#5a564e", borderTop: "1px solid #e8e5de", paddingTop: 12 }}>
+                        <span><strong style={{ color: "#1a1a1a" }}>{monthShifts.length}</strong> shift(s)</span>
+                        <span><strong style={{ color: "#1a1a1a" }}>{Math.round(totHours * 10) / 10}</strong> hours</span>
+                        {totPay > 0 && <span>≈ <strong style={{ color: "#1a1a1a" }}>{formatCurrency(totPay, monthShifts[0] ? monthShifts[0].currency : "AUD")}</strong> (est. before tax)</span>}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Review-before-save modal (parsed PDFs) */}
+              {pendingShifts && (
+                <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60, padding: 24 }} onClick={() => setPendingShifts(null)}>
+                  <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 24, maxWidth: 740, width: "100%", maxHeight: "86vh", overflowY: "auto" }}>
+                    <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 20, marginBottom: 4 }}>Review shifts before saving</div>
+                    <div style={{ fontSize: 11, color: "#8a8a82", marginBottom: 16 }}>Check the times and rate read from the PDF. Edit anything, remove any you don't want, then save.</div>
+                    {pendingShifts.map((s, idx) => (
+                      <div key={idx} style={{ border: "1px solid #e8e5de", borderRadius: 8, padding: 12, marginBottom: 10 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                          <span style={{ fontSize: 11, color: "#8a8a82" }}>{s.fileName}</span>
+                          <button className="export-btn" onClick={() => removePendingShift(idx)}>Remove</button>
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 8 }}>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Date</span><input type="date" style={shiftInputStyle} value={s.date || ""} onChange={e => updatePendingShift(idx, "date", e.target.value)} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Start</span><input type="time" style={shiftInputStyle} value={s.startTime || ""} onChange={e => updatePendingShift(idx, "startTime", e.target.value)} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>End</span><input type="time" style={shiftInputStyle} value={s.endTime || ""} onChange={e => updatePendingShift(idx, "endTime", e.target.value)} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Hours</span><input type="number" step="0.25" style={shiftInputStyle} value={s.hours ?? ""} onChange={e => updatePendingShift(idx, "hours", e.target.value === "" ? null : Number(e.target.value))} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Rate / hr</span><input type="number" step="0.01" style={shiftInputStyle} value={s.hourlyRate ?? ""} onChange={e => updatePendingShift(idx, "hourlyRate", e.target.value === "" ? null : Number(e.target.value))} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Total pay</span><input type="number" step="0.01" style={shiftInputStyle} value={s.totalPay ?? ""} onChange={e => updatePendingShift(idx, "totalPay", e.target.value === "" ? null : Number(e.target.value))} /></label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Currency</span>
+                            <select style={shiftInputStyle} value={s.currency || "AUD"} onChange={e => updatePendingShift(idx, "currency", e.target.value)}>
+                              <option>AUD</option><option>GBP</option><option>USD</option>
+                            </select>
+                          </label>
+                          <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Role</span><input style={shiftInputStyle} value={s.role || ""} onChange={e => updatePendingShift(idx, "role", e.target.value)} /></label>
+                          <label style={{ ...shiftFieldStyle, gridColumn: "span 2" }}><span style={shiftLabelStyle}>Hospital / site</span><input style={shiftInputStyle} value={s.hospital || ""} onChange={e => updatePendingShift(idx, "hospital", e.target.value)} /></label>
+                          <label style={{ ...shiftFieldStyle, gridColumn: "span 2" }}><span style={shiftLabelStyle}>Agency</span><input style={shiftInputStyle} value={s.agency || ""} onChange={e => updatePendingShift(idx, "agency", e.target.value)} /></label>
+                        </div>
+                      </div>
+                    ))}
+                    <div style={{ display: "flex", gap: 12, justifyContent: "flex-end", marginTop: 8 }}>
+                      <button className="export-btn" onClick={() => setPendingShifts(null)}>Cancel</button>
+                      <button className="save-btn" onClick={confirmPendingShifts}>Save {pendingShifts.length} shift(s)</button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Manual add / edit modal */}
+              {editingShift && (
+                <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60, padding: 24 }} onClick={() => setEditingShift(null)}>
+                  <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 24, maxWidth: 520, width: "100%", maxHeight: "86vh", overflowY: "auto" }}>
+                    <div style={{ fontFamily: "'Crimson Pro', serif", fontSize: 20, marginBottom: 16 }}>{editingShift.id ? "Edit shift" : "Add shift"}</div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(2,1fr)", gap: 10 }}>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Date</span><input type="date" style={shiftInputStyle} value={editingShift.date || ""} onChange={e => setEditingShift(s => ({ ...s, date: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Currency</span>
+                        <select style={shiftInputStyle} value={editingShift.currency || "AUD"} onChange={e => setEditingShift(s => ({ ...s, currency: e.target.value }))}>
+                          <option>AUD</option><option>GBP</option><option>USD</option>
+                        </select>
+                      </label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Start</span><input type="time" style={shiftInputStyle} value={editingShift.startTime || ""} onChange={e => setEditingShift(s => ({ ...s, startTime: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>End</span><input type="time" style={shiftInputStyle} value={editingShift.endTime || ""} onChange={e => setEditingShift(s => ({ ...s, endTime: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Hours (blank = auto)</span><input type="number" step="0.25" style={shiftInputStyle} value={editingShift.hours ?? ""} onChange={e => setEditingShift(s => ({ ...s, hours: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Rate / hr</span><input type="number" step="0.01" style={shiftInputStyle} value={editingShift.hourlyRate ?? ""} onChange={e => setEditingShift(s => ({ ...s, hourlyRate: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Total pay (optional)</span><input type="number" step="0.01" style={shiftInputStyle} value={editingShift.totalPay ?? ""} onChange={e => setEditingShift(s => ({ ...s, totalPay: e.target.value }))} /></label>
+                      <label style={shiftFieldStyle}><span style={shiftLabelStyle}>Role</span><input style={shiftInputStyle} value={editingShift.role || ""} onChange={e => setEditingShift(s => ({ ...s, role: e.target.value }))} /></label>
+                      <label style={{ ...shiftFieldStyle, gridColumn: "span 2" }}><span style={shiftLabelStyle}>Hospital / site</span><input style={shiftInputStyle} value={editingShift.hospital || ""} onChange={e => setEditingShift(s => ({ ...s, hospital: e.target.value }))} /></label>
+                      <label style={{ ...shiftFieldStyle, gridColumn: "span 2" }}><span style={shiftLabelStyle}>Agency</span><input style={shiftInputStyle} value={editingShift.agency || ""} onChange={e => setEditingShift(s => ({ ...s, agency: e.target.value }))} /></label>
+                      <label style={{ ...shiftFieldStyle, gridColumn: "span 2" }}><span style={shiftLabelStyle}>Notes</span><input style={shiftInputStyle} value={editingShift.notes || ""} onChange={e => setEditingShift(s => ({ ...s, notes: e.target.value }))} /></label>
+                    </div>
+                    <div style={{ display: "flex", gap: 12, justifyContent: "space-between", alignItems: "center", marginTop: 18 }}>
+                      <div>{editingShift.id && <button className="export-btn" onClick={() => { deleteShift(editingShift.id); setEditingShift(null); }}>Delete</button>}</div>
+                      <div style={{ display: "flex", gap: 12 }}>
+                        <button className="export-btn" onClick={() => setEditingShift(null)}>Cancel</button>
+                        <button className="save-btn" onClick={() => saveManualShift(editingShift)} disabled={!editingShift.date}>Save</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.render(<FinanceDashboard />, document.getElementById('root'));
+  </script>
+  <script>
+    // PWA offline support — only on the hosted (https) version, not in Electron
+    if ("serviceWorker" in navigator && location.protocol === "https:") {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  </script>
+</body>
+</html>
